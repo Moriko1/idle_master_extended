@@ -13,8 +13,9 @@ namespace IdleMasterExtended.Tests
     /// <summary>Opt-in read-only check of the app-owned remembered browser session; never launches idling.</summary>
     internal static class SessionLiveProbe
     {
-        public static int Run(bool identityOnly = false)
+        public static int Run(bool identityOnly = false, bool libraryContract = false)
         {
+            if (libraryContract) identityOnly = false;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             int exit = 6;
@@ -24,7 +25,7 @@ namespace IdleMasterExtended.Tests
                 timer.Tick += async (sender, args) =>
                 {
                     timer.Stop();
-                    try { exit = await ProbeAsync(identityOnly); }
+                    try { exit = await ProbeAsync(identityOnly, libraryContract); }
                     finally { context.ExitThread(); }
                 };
                 timer.Start();
@@ -33,7 +34,7 @@ namespace IdleMasterExtended.Tests
             return exit;
         }
 
-        private static async Task<int> ProbeAsync(bool identityOnly)
+        private static async Task<int> ProbeAsync(bool identityOnly, bool libraryContract)
         {
             SteamReadStatus initialized = SteamReadStatus.TransientFailure;
             SteamReadStatus account = SteamReadStatus.TransientFailure;
@@ -42,6 +43,7 @@ namespace IdleMasterExtended.Tests
             int recoveryAttempts = 0;
             int? games = null, eligible = null, cards = null, privateGames = null;
             string scanMessage = null;
+            string contractReport = null;
             int exit = 6;
             using (var host = new Form { ShowInTaskbar = false, Width = 100, Height = 100 })
             using (var browser = new WebView2 { Dock = DockStyle.Fill })
@@ -68,9 +70,17 @@ namespace IdleMasterExtended.Tests
                         verified = validation.IsSuccess;
                         recoveryAttempts = session.RecoveryAttempts;
                         exit = verified && identityOnly ? 0 : 2;
-                        if (verified && !identityOnly)
+                        if (verified && libraryContract)
                         {
-                            var library = new OwnedGamesReader(session.Client);
+                            var probe = new LiveLibraryContractProbe();
+                            var privacy = await probe.ReadPrivateAsync(validation.Value, session.Client, cancellation.Token, session.GetWebApiTokenAsync);
+                            contractReport = probe.Report;
+                            badges = privacy.Status;
+                            if (privacy.IsSuccess) { privateGames = privacy.Value.Count; exit = 0; }
+                        }
+                        else if (verified && !identityOnly)
+                        {
+                            var library = new OwnedGamesReader(session.Client, webApiTokenProvider: session.GetWebApiTokenAsync);
                             var scan = await new GameQueueScanner(session.Client, library, library)
                                 .ReadAsync(validation.Value.ProfileUrl, null, cancellation.Token);
                             badges = scan.Status;
@@ -101,16 +111,19 @@ namespace IdleMasterExtended.Tests
             var report = string.Join(Environment.NewLine, new[] {
                 "Initialization status: " + initialized,
                 "Identity only: " + identityOnly.ToString().ToLowerInvariant(),
+                "Library contract only: " + libraryContract.ToString().ToLowerInvariant(),
                 "Official browser recovery attempts: " + recoveryAttempts,
                 "Verified private app count: " + (privateGames?.ToString() ?? "unavailable"),
                 "Account status: " + account,
                 "Verified account: " + verified.ToString().ToLowerInvariant(),
-                "Badge scan status: " + (identityOnly ? "not run" : badges.ToString()),
+                "Badge scan status: " + (identityOnly || libraryContract ? "not run" : badges.ToString()),
+                "Private library status: " + (libraryContract ? badges.ToString() : "not separately probed"),
                 "Badge scan message: " + (scanMessage ?? "unavailable"),
                 "Scanned games: " + Number(games),
                 "Games with drops: " + Number(eligible),
                 "Remaining cards: " + Number(cards),
             });
+            if (libraryContract && contractReport != null) report += Environment.NewLine + contractReport;
             Console.WriteLine(report);
             var root = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
             while (root != null && !Directory.Exists(Path.Combine(root.FullName, ".git"))) root = root.Parent;
@@ -118,7 +131,7 @@ namespace IdleMasterExtended.Tests
             {
                 var artifacts = Path.Combine(root.FullName, "artifacts");
                 Directory.CreateDirectory(artifacts);
-                File.WriteAllText(Path.Combine(artifacts, identityOnly ? "live-identity-report.txt" : "live-session-report.txt"), report + Environment.NewLine);
+                File.WriteAllText(Path.Combine(artifacts, libraryContract ? "live-library-contract-report.txt" : identityOnly ? "live-identity-report.txt" : "live-session-report.txt"), report + Environment.NewLine);
             }
             return exit;
         }

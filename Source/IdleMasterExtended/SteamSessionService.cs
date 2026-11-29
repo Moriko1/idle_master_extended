@@ -30,6 +30,7 @@ namespace IdleMasterExtended
         public SteamHttpClient Client { get; private set; }
         internal int RecoveryAttempts { get; private set; }
         private bool disposed, configured;
+        private int browserThreadId;
         private Task profileCleanup;
         internal bool IsCleaningUp => profileCleanup != null && !profileCleanup.IsCompleted;
         public bool IsInitialized => configured && !IsCleaningUp && !disposed && Browser != null && !Browser.IsDisposed && Browser.CoreWebView2 != null;
@@ -47,6 +48,7 @@ namespace IdleMasterExtended
             if (IsCleaningUp) throw new InvalidOperationException("Steam browser data is still being cleared.");
             token.ThrowIfCancellationRequested();
             System.IO.Directory.CreateDirectory(AppPaths.Data);
+            browserThreadId = Thread.CurrentThread.ManagedThreadId;
             Browser = browser; configured = false;
             if (browser.CoreWebView2 == null)
             {
@@ -70,6 +72,61 @@ namespace IdleMasterExtended
             configured = true;
         }
         internal void InvalidateVerification() { verifiedAt = null; verifiedCookie = null; }
+        internal Task<SteamReadResult<string>> GetWebApiTokenAsync(string expectedSteamId, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (Thread.CurrentThread.ManagedThreadId == browserThreadId)
+                return GetWebApiTokenOnUiAsync(expectedSteamId, token);
+            return MarshalTokenReadAsync(expectedSteamId, token);
+        }
+        private async Task<SteamReadResult<string>> MarshalTokenReadAsync(string expectedSteamId, CancellationToken token)
+        {
+            var completed = new TaskCompletionSource<SteamReadResult<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (token.Register(() => completed.TrySetCanceled()))
+            {
+                try
+                {
+                    if (Browser == null || Browser.IsDisposed || !Browser.IsHandleCreated)
+                        return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser is unavailable. Retry shortly.");
+                    Browser.BeginInvoke(new Action(async () =>
+                    {
+                        if (completed.Task.IsCompleted || token.IsCancellationRequested) return;
+                        try { completed.TrySetResult(await GetWebApiTokenOnUiAsync(expectedSteamId, token)); }
+                        catch (OperationCanceledException) { completed.TrySetCanceled(); }
+                        catch (Exception) { completed.TrySetResult(SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's library access is temporarily unavailable. Retry shortly.")); }
+                    }));
+                }
+                catch (InvalidOperationException) { return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser is unavailable. Retry shortly."); }
+                return await completed.Task.ConfigureAwait(false);
+            }
+        }
+        private async Task<SteamReadResult<string>> GetWebApiTokenOnUiAsync(string expectedSteamId, CancellationToken token)
+        {
+            await gate.WaitAsync(token);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                if (!IsInitialized || Current == null || Client == null)
+                    return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser is unavailable. Retry shortly.");
+                if (Current.SteamId.ToString(System.Globalization.CultureInfo.InvariantCulture) != expectedSteamId)
+                    return SteamReadResult<string>.Failed(SteamReadStatus.LoginRequired, "Steam account changed. Switch account and scan again.");
+                // The already authenticated Community cookie contains the access JWT.
+                // Reading this local browser cookie requires no navigation or refresh request.
+                var cookies = await AsyncDeadline.WaitAsync(Browser.CoreWebView2.CookieManager.GetCookiesAsync("https://steamcommunity.com/"), TimeSpan.FromSeconds(10), token);
+                token.ThrowIfCancellationRequested();
+                var login = cookies.FirstOrDefault(cookie => cookie.Name == "steamLoginSecure" && IsCommunityCookie(cookie.Name, cookie.Domain));
+                var read = SteamBrowserTokenBridge.ParseCommunityCookie(login?.Value, expectedSteamId);
+                token.ThrowIfCancellationRequested();
+                if (Current == null || Current.SteamId.ToString(System.Globalization.CultureInfo.InvariantCulture) != expectedSteamId)
+                    return SteamReadResult<string>.Failed(SteamReadStatus.LoginRequired, "Steam account changed. Switch account and scan again.");
+                return read;
+            }
+            catch (TimeoutException) { return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser took too long to respond. Retry shortly; your sign-in has been kept."); }
+            catch (OperationCanceledException) { token.ThrowIfCancellationRequested(); return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser is unavailable. Retry shortly; your sign-in has been kept."); }
+            catch (InvalidOperationException) { return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser is unavailable. Retry shortly; your sign-in has been kept."); }
+            catch (System.Runtime.InteropServices.COMException) { return SteamReadResult<string>.Failed(SteamReadStatus.TransientFailure, "Steam's browser is unavailable. Retry shortly; your sign-in has been kept."); }
+            finally { gate.Release(); }
+        }
         public async Task<SteamReadResult<SteamSession>> ValidateAsync(CancellationToken token, bool restoreRemembered = true)
         {
             await gate.WaitAsync(token);

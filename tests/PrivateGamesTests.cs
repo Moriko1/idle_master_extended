@@ -19,6 +19,7 @@ namespace IdleMasterExtended.Tests
         public static async Task RunAllAsync()
         {
             await AuthenticatedReadUsesAnEmptyRequest();
+            await ModernBrowserProofKeepsPrivateResultsFresh();
             await SameAccountProofIsRequired();
             await UnknownAndMalformedListsAreRejected();
             await ErrorsAndRedirectsKeepTheirClassification();
@@ -60,6 +61,43 @@ namespace IdleMasterExtended.Tests
                 read = await ReadApi(body);
                 Require(read.IsSuccess && read.Value.Count == 0, "A verified empty private-app message was rejected.");
             }
+        }
+
+        private static async Task ModernBrowserProofKeepsPrivateResultsFresh()
+        {
+            var root = Proof();
+            ChangeLoader(root, 0, template => {
+                template.Remove("strWebAPIToken");
+                template["header"] = new Dictionary<string, object>();
+                template["currentUserLinkDetails"] = new Dictionary<string, object>();
+            });
+            var loaders = (object[])root["loaderData"];
+            root["loaderData"] = new object[] { null, Json().DeserializeObject((string)loaders[1]),
+                new Dictionary<string, object> { { "navigation", true } }, loaders[0] };
+            var community = new FakeCommunity(Page(root));
+            var providerCalls = 0;
+            var apiReads = 0;
+            var handler = new ApiHandler((request, token) =>
+            {
+                apiReads++;
+                Require(Query(request.RequestUri, "access_token") == Token &&
+                    Json().Deserialize<Dictionary<string, object>>(Query(request.RequestUri, "input_json")).Count == 0,
+                    "The modern privacy path changed its account-scoped empty-request contract.");
+                return Task.FromResult(Reply(apiReads == 1 ? "{\"response\":{\"private_apps\":{\"appids\":[10,20]}}}"
+                    : "{\"response\":{\"private_apps\":{\"appids\":[20]}}}"));
+            });
+            var reader = new OwnedGamesReader(community, () => handler, CommunityReadTests.NewBudget(),
+                webApiTokenProvider: (expected, cancellation) =>
+                {
+                    providerCalls++;
+                    Require(expected == SteamId, "The modern privacy token was not bound to the verified account.");
+                    return Task.FromResult(SteamReadResult<string>.Succeeded(Token));
+                });
+            var first = await reader.ReadPrivateAsync(Profile, CancellationToken.None);
+            var second = await reader.ReadPrivateAsync(Profile, CancellationToken.None);
+            Require(first.IsSuccess && first.Value.SetEquals(new[] { 10, 20 }) && second.IsSuccess && second.Value.SetEquals(new[] { 20 })
+                && providerCalls == 1 && community.ReadCount == 1 && apiReads == 2,
+                "Modern browser proof was not shared safely, or old private-app results were cached.");
         }
 
         private static async Task SameAccountProofIsRequired()

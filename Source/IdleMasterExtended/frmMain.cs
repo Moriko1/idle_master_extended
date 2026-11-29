@@ -321,7 +321,7 @@ namespace IdleMasterExtended
             if (libraryReader == null || !ReferenceEquals(libraryClient, session.Client))
             {
                 libraryClient = session.Client;
-                libraryReader = new OwnedGamesReader(libraryClient);
+                libraryReader = new OwnedGamesReader(libraryClient, webApiTokenProvider: session.GetWebApiTokenAsync);
             }
             return libraryReader;
         }

@@ -1,6 +1,16 @@
-# Prerelease validation: 1.12.0-preview.7
+# Prerelease validation: 1.12.0-preview.8
 
-Validation performed on the Windows development host for the corrected Moriko1 prerelease.
+Validation performed on the Windows development host for Spooky's fork. Historical results below retain their original build names.
+
+## Signed-in launch failure in preview.8
+
+On November 29, the installed preview.7 reported `MalformedPage` before reading badge page 1. The minimal opt-in library probe reproduced successful remembered-account verification and matching viewer/template/own-profile identities, followed by failure because Steam no longer serialized `strWebAPIToken` into the template loader. There was no current application crash event or request-throttling diagnostic associated with this failure.
+
+The current official Steam Community client explicitly leaves that embedded token undefined. A read-only live check established that the already authenticated Community access token is accepted by the private-library API (HTTP 200 with Steam result code 1). The app now reads that existing access token through its dedicated WebView2 profile after independently verifying the account and own-profile page. Both the cookie's account prefix and the token subject must match. It adds no token-refresh requests, does not extract refresh credentials, and keeps the access token only briefly in memory. Legacy embedded tokens remain supported. Missing or conflicting proof cannot become an empty library or overwrite previous card counts.
+
+Both x64 Release executables built without compiler warnings/errors, and all 12 local regression suites passed. Coverage now includes the observed token-free template, reordered and mixed loader records, ambiguous/missing proof, fresh private/owned API reads with one short-lived token, provider failures/cancellation, malformed/oversized cookies and JWTs, encoded separators, strict account-prefix/subject matching and terminal-newline rejection. The opt-in contract probe has redaction fixtures and reports only structural field names, fixed statuses and match booleans. All 60 synthetic light/dark DPI renders passed; actual monitor DPI changes were not performed.
+
+A minimal live check through the final production token provider verified the remembered account without browser recovery and read 10 private apps (HTTP 200 and Steam result code 1). A normal minimized startup is checked after local installation; its completed scan outcome is recorded separately in the release notes. Sustained card drops, real expired-session renewal and the user-operated gameplay warm-up flow remain manual checks. No helpers are started by these checks.
 
 ## Scan performance and responsiveness in preview.7
 

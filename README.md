@@ -2,7 +2,7 @@
 
 A small Windows desktop app for periodically idling Steam Trading Cards.
 
-This is [Moriko1's fork](https://github.com/Moriko1/idle_master_extended) of
+This is [Spooky's fork](https://github.com/Moriko1/idle_master_extended) of
 [jonas-med-ett-s/idle_master_extended](https://github.com/jonas-med-ett-s/idle_master_extended),
 originally created by [jshackles](https://github.com/jshackles/idle_master).
 It keeps the existing WinForms interface, idling modes, filters, themes and translations.
@@ -23,6 +23,7 @@ Steam handles QR sign-in, passwords, Steam Guard and account challenges. The app
 browser profile and does not store passwords or copied cookies in ordinary settings or logs.
 Your Community login must match the account in the running Steam client.
 **Switch account** and **Sign out** affect this app's session.
+Library checks also support Steam pages that omit their former embedded API token. The app uses the already authenticated Community access token, verifies the same account, and retains it only briefly in memory.
 When a Community access cookie expires, Steam's official browser page gets one bounded
 attempt to restore the remembered account before the app asks for sign-in. Recovery still
 requires verified access to the same account; cookies or a successful page load alone do not prove login.

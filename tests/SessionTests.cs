@@ -13,7 +13,12 @@ namespace IdleMasterExtended.Tests
             // Earlier desktop fixtures install a WinForms context without a message loop.
             // These pure fake-task deadlines run without that context; production keeps UI affinity.
             var context = SynchronizationContext.Current;
-            try { SynchronizationContext.SetSynchronizationContext(null); AsyncDeadlineTests.RunAllAsync().GetAwaiter().GetResult(); }
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                AsyncDeadlineTests.RunAllAsync().GetAwaiter().GetResult();
+                SteamBrowserTokenTests.RunAllAsync().GetAwaiter().GetResult();
+            }
             finally { SynchronizationContext.SetSynchronizationContext(context); }
             using (var service = new SteamSessionService())
             {

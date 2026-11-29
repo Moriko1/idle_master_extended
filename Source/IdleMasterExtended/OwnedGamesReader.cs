@@ -29,12 +29,14 @@ namespace IdleMasterExtended
         private const string ApiEndpoint = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/";
         private const string PrivateApiEndpoint = "https://api.steampowered.com/IAccountPrivateAppsService/GetPrivateAppList/v1/";
         private const int MaximumGames = 100000;
+        private const int MaximumProofLoaders = 128;
         private const string InvalidLibrary = "Steam's owned game list could not be verified. Your previous game list has been kept.";
         private const string InvalidPrivateList = "Steam's private game list could not be verified. Your previous game list has been kept.";
         private readonly ICommunityClient community;
         private readonly Func<HttpMessageHandler> transportFactory;
         private readonly SteamRequestBudget requestBudget;
         private readonly Func<TimeSpan> elapsed;
+        private readonly Func<string, CancellationToken, Task<SteamReadResult<string>>> webApiTokenProvider;
         private readonly SemaphoreSlim proofGate = new SemaphoreSlim(1, 1);
         private readonly object proofSync = new object();
         private string proofAccount;
@@ -42,9 +44,11 @@ namespace IdleMasterExtended
         private TimeSpan? proofAt;
 
         public OwnedGamesReader(ICommunityClient community, Func<HttpMessageHandler> transportFactory = null,
-            SteamRequestBudget requestBudget = null, Func<TimeSpan> elapsed = null)
+            SteamRequestBudget requestBudget = null, Func<TimeSpan> elapsed = null,
+            Func<string, CancellationToken, Task<SteamReadResult<string>>> webApiTokenProvider = null)
         {
             this.community = community ?? throw new ArgumentNullException(nameof(community));
+            this.webApiTokenProvider = webApiTokenProvider;
             this.requestBudget = requestBudget ?? (community as SteamHttpClient)?.RequestBudget ?? SteamRequestBudget.Shared;
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             this.elapsed = elapsed ?? (() => stopwatch.Elapsed);
@@ -190,6 +194,22 @@ namespace IdleMasterExtended
                 if (status != SteamReadStatus.Success)
                     return SteamReadResult<string>.Failed(status,
                         status == SteamReadStatus.LoginRequired ? "Sign in to the same Steam account again to continue." : privateGames ? InvalidPrivateList : InvalidLibrary);
+                if (token == null)
+                {
+                    // Current Steam pages no longer embed an API token. The authenticated
+                    // browser session supplies its existing Community access token only after
+                    // this page proves the same account owns the requested profile.
+                    if (webApiTokenProvider == null)
+                        return SteamReadResult<string>.Failed(SteamReadStatus.MalformedPage, privateGames ? InvalidPrivateList : InvalidLibrary);
+                    var supplied = await webApiTokenProvider(steamId, cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (supplied == null)
+                        return SteamReadResult<string>.Failed(SteamReadStatus.MalformedPage, privateGames ? InvalidPrivateList : InvalidLibrary);
+                    if (!supplied.IsSuccess) return supplied;
+                    token = supplied.Value;
+                    if (!IsValidToken(token))
+                        return SteamReadResult<string>.Failed(SteamReadStatus.MalformedPage, privateGames ? InvalidPrivateList : InvalidLibrary);
+                }
                 lock (proofSync)
                 {
                     proofAccount = steamId;
@@ -238,17 +258,45 @@ namespace IdleMasterExtended
                 var identity = AccountStatus(user, steamId);
                 if (identity != SteamReadStatus.Success) return identity;
                 var loaders = root.TryGetValue("loaderData", out value) ? value as object[] : null;
-                if (loaders == null || loaders.Length < 2) return SteamReadStatus.MalformedPage;
-                var template = DecodedObject(loaders[0]);
-                var ownProfile = DecodedObject(loaders[1]);
-                if (template == null || ownProfile == null) return SteamReadStatus.MalformedPage;
-                identity = AccountStatus(template, steamId);
-                if (identity != SteamReadStatus.Success) return identity;
-                identity = AccountStatus(ownProfile, steamId);
-                if (identity != SteamReadStatus.Success) return identity;
-                if (!ownProfile.TryGetValue("bOwnProfile", out value) || !(value is bool))
+                if (loaders == null || loaders.Length == 0 || loaders.Length > MaximumProofLoaders)
                     return SteamReadStatus.MalformedPage;
-                if (!(bool)value) return SteamReadStatus.LoginRequired;
+                var hasTemplate = false;
+                var hasOwnProfile = false;
+                string embeddedToken = null;
+                foreach (var loaderValue in loaders)
+                {
+                    // Routes can insert or reorder loaders. Recognize only top-level proof
+                    // fields; nested per-game data is never a source of account credentials.
+                    var loader = DecodedObject(loaderValue);
+                    if (loader == null) continue;
+                    var hasToken = loader.ContainsKey("strWebAPIToken");
+                    var isTemplate = hasToken || (loader.ContainsKey("header") && loader.ContainsKey("currentUserLinkDetails"));
+                    var isOwnProfile = loader.ContainsKey("bOwnProfile");
+                    if (!isTemplate && !isOwnProfile) continue;
+                    identity = AccountStatus(loader, steamId);
+                    if (identity != SteamReadStatus.Success) return identity;
+                    if (isTemplate)
+                    {
+                        // Even matching duplicates are ambiguous route evidence. Never pick
+                        // the first or last token while silently ignoring another candidate.
+                        if (hasTemplate) return SteamReadStatus.MalformedPage;
+                        hasTemplate = true;
+                        if (hasToken)
+                        {
+                            embeddedToken = loader["strWebAPIToken"] as string;
+                            if (!IsValidToken(embeddedToken)) return SteamReadStatus.MalformedPage;
+                        }
+                    }
+                    if (isOwnProfile)
+                    {
+                        if (hasOwnProfile) return SteamReadStatus.MalformedPage;
+                        hasOwnProfile = true;
+                        value = loader["bOwnProfile"];
+                        if (!(value is bool)) return SteamReadStatus.MalformedPage;
+                        if (!(bool)value) return SteamReadStatus.LoginRequired;
+                    }
+                }
+                if (!hasTemplate || !hasOwnProfile) return SteamReadStatus.MalformedPage;
                 var config = root.TryGetValue("Config", out value) ? Object(value) : null;
                 if (config != null && config.TryGetValue("WEBAPI_BASE_URL", out value))
                 {
@@ -260,10 +308,7 @@ namespace IdleMasterExtended
                         || !string.IsNullOrEmpty(configured.Query) || !string.IsNullOrEmpty(configured.Fragment))
                         return SteamReadStatus.MalformedPage;
                 }
-                if (!template.TryGetValue("strWebAPIToken", out value) || !(value is string)) return SteamReadStatus.MalformedPage;
-                token = (string)value;
-                if (token.Length == 0 || token.Length > 16384 || token.Any(char.IsWhiteSpace))
-                { token = null; return SteamReadStatus.MalformedPage; }
+                token = embeddedToken;
                 return SteamReadStatus.Success;
             }
             catch (ArgumentException) { return SteamReadStatus.MalformedPage; }
@@ -351,6 +396,9 @@ namespace IdleMasterExtended
         }
 
         private static Dictionary<string, object> Object(object value) => value as Dictionary<string, object>;
+
+        private static bool IsValidToken(string value) =>
+            value != null && value.Length > 0 && value.Length <= 16384 && !value.Any(char.IsWhiteSpace);
 
         private static Dictionary<string, object> DecodedObject(object value)
         {
